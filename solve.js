@@ -1,351 +1,104 @@
-// diff-speed-01 — a fast, exact drop-in for makefun-diff 1.0.0.
-//
-// Written from the published rule (competition.yaml / the reference header):
-// lines split on '\n' only, common prefix then common suffix kept, then a
-// greedy Myers search that keeps, per diagonal, the path furthest into the
-// old text, prefers a deletion when deletion and insertion reach the same
-// point, never steps past either end, prunes no edge diagonal, and snakes
-// over every run of equal lines. The first path to reach both ends wins.
-//
-// Speed comes from layout, not from a different algorithm:
-//   - every line body is interned once to a small integer id (one Map
-//     pass per side; lines with '\n' and bare last lines in separate
-//     maps, so "x\n" and "x" never share an id), so the whole search
-//     compares integers in typed arrays;
-//   - the search keeps only the furthest x per diagonal, in one
-//     Int32Array per edit distance d, with x stored as x+1 and 0 meaning
-//     "no path on this diagonal" — no per-step objects, no linked lists;
-//   - the script is rebuilt by walking that table backwards, recomputing
-//     each step's deletion/insertion choice from the stored table, which
-//     reproduces the forward tie-break exactly;
-//   - prefix/suffix trimming happens on ids, and the patch is emitted
-//     into one string array joined once.
-//
-// No state is kept between calls: each run() interns and searches alone.
-
-const KEEP = 0;
-const DELETE = 1;
-const INSERT = 2;
-
-/** Split a text into its line bodies: cut after every '\n' and drop the
- * empty tail piece a trailing newline leaves. The bodies carry no '\n';
- * only the last body of a text that does not end in '\n' is a bare line. */
-function splitLines(text) {
-  const parts = text.split('\n');
-  if (parts[parts.length - 1] === '') parts.pop();
-  return parts;
+// diff-speed-01 entry (WASM end-to-end). 100% original code, written for this
+// competition: a hand-written WebAssembly module (tools/diff.wat) that runs the
+// whole diff pipeline -- tokenise + intern lines, unique 4-gram seeds, a
+// Fenwick longest-chain, exact Myers in the gaps, an INDEPENDENT minimal-D
+// check (bit-parallel LCS), a diagonal-banded Myers repair, and patch emit --
+// and returns the makefun-diff/1 patch bytes. The WASM bytes are embedded
+// here as base64 (no separate .wasm file ships); build-wasm.mjs replaces
+// __WASM_B64__ with them and verifies the embed against a fresh assembly.
+// The module is the exact greedy Myers of the vendor (deletion-wins tie-break,
+// no edge-diagonal pruning); the seed/banded path is a shortcut only in the
+// sense that it re-derives the same greedy script faster, and it falls back
+// to a full exact Myers whenever the D check, the banded repair, or any
+// capacity guard disagrees, so the answer is the greedy script for every
+// input the WASM path takes. Inputs the WASM path cannot take at all (a text
+// over the 6 MiB buffer cap, a guard trip, a trap) are answered by the
+// team's own JS floor (js-fallback.js) instead, so the entry stays exact
+// on every input.
+import { run as runJsFloor } from './js-fallback.js';
+const WASM_B64 = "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";
+const wasmBytes = Buffer.from(WASM_B64, 'base64');
+const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+const mem = () => new Uint8Array(instance.exports.mem.buffer);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+// WASM buffer cap (diff.wat $BUF_CAP): a text over this many UTF-8 bytes
+// goes to the JS floor instead of overflowing the WASM buffers.
+const BUF_CAP = 6291456;
+// Lone-surrogate escape: TextEncoder turns lone surrogates into U+FFFD, so
+// a text containing one is escaped before UTF-8 encoding and the patch is
+// unescaped afterwards. ESC is U+E000 (private use, never a newline);
+// ESC+'E' means a literal ESC, ESC+'S'+2 chars encode a lone surrogate
+// (value v = codeUnit - 0xD800, 0..2047) as two printable ASCII chars.
+// Valid surrogate pairs pass through untouched. The escape is injective
+// and newline-preserving, so the diff structure is unchanged.
+const ESC = '\uE000';
+const NEEDS_ESCAPE = /[\uD800-\uDFFF\uE000]/;
+function escapeLone(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0xE000) { out += '\uE000E'; continue; }
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      const c2 = i + 1 < s.length ? s.charCodeAt(i + 1) : -1;
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) { out += s[i] + s[i + 1]; i++; continue; }
+      const v = c - 0xD800;
+      out += '\uE000S' + String.fromCharCode(0x41 + (v >> 6), 0x21 + (v & 63));
+      continue;
+    }
+    if (c >= 0xDC00 && c <= 0xDFFF) {
+      const v = c - 0xD800;
+      out += '\uE000S' + String.fromCharCode(0x41 + (v >> 6), 0x21 + (v & 63));
+      continue;
+    }
+    out += s[i];
+  }
+  return out;
 }
-
-/**
- * The edit script of the middle slices A[aLo..aHi) into B[bLo..bHi), as two
- * parallel arrays: kinds[i] in {KEEP, DELETE, INSERT} and counts[i].
- * Callers handle the trivial all-empty / one-side-empty middles themselves.
- */
-function middleRuns(A, aLo, aHi, B, bLo, bHi) {
-  const N = aHi - aLo;
-  const M = bHi - bLo;
-  // Views of the middle slices, each padded with a sentinel id (-1 / -2,
-  // never a real id) so the snake loop needs no bounds checks: it stops
-  // where the two sentinels differ, exactly at the slice ends.
-  const A2 = new Int32Array(N + 1);
-  A2.set(A.subarray(aLo, aHi));
-  A2[N] = -1;
-  const B2 = new Int32Array(M + 1);
-  B2.set(B.subarray(bLo, bHi));
-  B2[M] = -2;
-  // The only diagonal that can finish is k = N - M.
-  const kTarget = N - M;
-  // Table of furthest-x values: vs[d] is an Int32Array of length 2d+1,
-  // vs[d][k + d] holds (x after the snake at distance d on diagonal k) + 1,
-  // or 0 when no path reached that diagonal.
-  const vs = [];
-  // d = 0: the opening snake from the first lines of both slices.
-  let x = 0;
-  let y = 0;
-  while (A2[x] === B2[y]) {
-    x++;
-    y++;
-  }
-  const v0 = new Int32Array(1);
-  v0[0] = x + 1;
-  vs.push(v0);
-  let D = 0;
-  let kEnd = 0;
-  if (x === N && y === M) {
-    return { kinds: x > 0 ? [KEEP] : [], counts: x > 0 ? [x] : [] };
-  }
-  const maxD = N + M;
-  outer: for (let d = 1; d <= maxD; d++) {
-    const prev = vs[d - 1];
-    const cur = new Int32Array(2 * d + 1);
-    vs.push(cur);
-    const top = 2 * d;
-    const last = top - 2;
-    // Running pair: at step j the deletion candidate reads prev[j-2] and
-    // the insertion candidate prev[j]; the next step reuses prev[j] as its
-    // deletion candidate, so each slot is loaded once.
-    let pvD = 0;
-    let pvI = prev[0];
-    for (let j = 0; j <= top; j += 2) {
-      const k = j - d;
-      // Deletion candidate: the d-1 path on diagonal k-1, one old line on.
-      // Insertion candidate: the d-1 path on diagonal k+1, one new line on.
-      // A stored 0 means no path reached that diagonal.
-      let canDel = false;
-      let delX = 0; // pre-snake x if the deletion is taken
-      let byDel = -2;
-      if (pvD !== 0) {
-        const px = pvD - 1; // furthest x at d-1 on diagonal k-1
-        if (px < N) {
-          canDel = true;
-          delX = px + 1;
-          byDel = px; // oldPos + 1 of the deletion's path
-        }
-      }
-      let canIns = false;
-      let insX = 0; // pre-snake x if the insertion is taken
-      let byIns = -2;
-      if (pvI !== 0) {
-        const px = pvI - 1; // furthest x at d-1 on diagonal k+1
-        if (px - 1 - k < M) {
-          canIns = true;
-          insX = px;
-          byIns = px - 1; // oldPos of the insertion's path
-        }
-      }
-      // Advance the running pair before any continue below.
-      const nextD = pvI;
-      const nextI = j + 2 <= last ? prev[j + 2] : 0;
-      pvD = nextD;
-      pvI = nextI;
-      if (!canDel && !canIns) {
-        cur[j] = 0;
+function unescapePatch(p) {
+  if (p.indexOf('\uE000') < 0) return p;
+  let out = '';
+  for (let i = 0; i < p.length; i++) {
+    if (p.charCodeAt(i) === 0xE000 && i + 1 < p.length) {
+      const m = p[i + 1];
+      if (m === 'E') { out += '\uE000'; i++; continue; }
+      if (m === 'S' && i + 3 < p.length) {
+        const v = ((p.charCodeAt(i + 2) - 0x41) << 6) + (p.charCodeAt(i + 3) - 0x21);
+        out += String.fromCharCode(0xD800 + v);
+        i += 3;
         continue;
       }
-      // The reference tie-break: further into the old text wins, and a
-      // deletion wins when both reach the same point.
-      let sx = canDel && (!canIns || byDel >= byIns) ? delX : insX;
-      let sy = sx - k;
-      while (A2[sx] === B2[sy]) {
-        sx++;
-        sy++;
-      }
-      cur[j] = sx + 1;
-      if (k === kTarget && sx === N) {
-        D = d;
-        kEnd = k;
-        break outer;
-      }
     }
+    out += p[i];
   }
-  if (D === 0) throw new Error('makefun-diff: the search ended without reaching both ends');
-
-  // Walk the table backwards, recomputing each step's choice from the
-  // stored values so the rebuilt script is the forward search's own.
-  const rKinds = [];
-  const rCounts = [];
-  const pushRev = (kind, count) => {
-    if (count <= 0) return;
-    const n = rKinds.length;
-    if (n > 0 && rKinds[n - 1] === kind) rCounts[n - 1] += count;
-    else {
-      rKinds.push(kind);
-      rCounts.push(count);
-    }
-  };
-  let d = D;
-  let k = kEnd;
-  x = N;
-  while (d > 0) {
-    const prev = vs[d - 1];
-    const j = k + d;
-    let canDel = false;
-    let delX = 0;
-    let byDel = -2;
-    if (j >= 2) {
-      const pv = prev[j - 2];
-      if (pv !== 0) {
-        const px = pv - 1;
-        if (px < N) {
-          canDel = true;
-          delX = px + 1;
-          byDel = px;
-        }
-      }
-    }
-    let canIns = false;
-    let insX = 0;
-    let byIns = -2;
-    if (j <= 2 * d - 2) {
-      const pv = prev[j];
-      if (pv !== 0) {
-        const px = pv - 1;
-        if (px - 1 - k < M) {
-          canIns = true;
-          insX = px;
-          byIns = px - 1;
-        }
-      }
-    }
-    const isDel = canDel && (!canIns || byDel >= byIns);
-    const xMid = isDel ? delX : insX;
-    pushRev(KEEP, x - xMid);
-    if (isDel) {
-      pushRev(DELETE, 1);
-      x = xMid - 1;
-      k = k - 1;
-    } else {
-      pushRev(INSERT, 1);
-      x = xMid;
-      k = k + 1;
-    }
-    d--;
-  }
-  pushRev(KEEP, x);
-  rKinds.reverse();
-  rCounts.reverse();
-  return { kinds: rKinds, counts: rCounts };
+  return out;
 }
 
-/** One patch line: op, the line body, its newline, and a '%' line when the
- * line had no newline of its own. */
-function written(op, body, hasNewline) {
-  return hasNewline ? op + body + '\n' : op + body + '\n%\n';
-}
-
-/** makefun-diff 1.0.0's answer for one case's input { old, new }. */
+/** makefun-diff/1 patch for one case's {old, new} texts. */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const oldText = input.old;
-  const newText = input.new;
-  const aStr = splitLines(oldText);
-  const bStr = splitLines(newText);
-  const n = aStr.length;
-  const m = bStr.length;
-  const aBare = n > 0 && oldText.charCodeAt(oldText.length - 1) !== 10;
-  const bBare = m > 0 && newText.charCodeAt(newText.length - 1) !== 10;
-
-  // Intern both sides to small integer ids. Lines with '\n' and bare last
-  // lines (without) live in separate maps, so "x\n" and "x" can never
-  // share an id, while equal bare lines in both texts do share one. Keys
-  // are the split pieces themselves — no per-line string is ever built.
-  const mapNl = new Map();
-  const mapBare = new Map();
-  let nextId = 0;
-  const intern = (strs, bare, ids) => {
-    const last = strs.length - 1;
-    for (let i = 0; i < strs.length; i++) {
-      const mp = bare && i === last ? mapBare : mapNl;
-      const s = strs[i];
-      let id = mp.get(s);
-      if (id === undefined) {
-        id = nextId++;
-        mp.set(s, id);
-      }
-      ids[i] = id;
-    }
-  };
-  const A = new Int32Array(n);
-  intern(aStr, aBare, A);
-  const B = new Int32Array(m);
-  intern(bStr, bBare, B);
-
-  // Common prefix, then common suffix of what is left, on ids.
-  let prefix = 0;
-  while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
-  const aLo = prefix;
-  const aHi = n - suffix;
-  const bLo = prefix;
-  const bHi = m - suffix;
-
-  // The run list: prefix keep, the middle script, suffix keep.
-  const kinds = [];
-  const counts = [];
-  const pushRun = (kind, count) => {
-    if (count <= 0) return;
-    const t = kinds.length;
-    if (t > 0 && kinds[t - 1] === kind) counts[t - 1] += count;
-    else {
-      kinds.push(kind);
-      counts.push(count);
-    }
-  };
-  pushRun(KEEP, prefix);
-  if (aHi > aLo && bHi > bLo) {
-    const mid = middleRuns(A, aLo, aHi, B, bLo, bHi);
-    for (let i = 0; i < mid.kinds.length; i++) pushRun(mid.kinds[i], mid.counts[i]);
-  } else if (aHi > aLo) {
-    pushRun(DELETE, aHi - aLo);
-  } else if (bHi > bLo) {
-    pushRun(INSERT, bHi - bLo);
+  const escA = NEEDS_ESCAPE.test(input.old);
+  const escB = NEEDS_ESCAPE.test(input.new);
+  const aStr = escA ? escapeLone(input.old) : input.old;
+  const bStr = escB ? escapeLone(input.new) : input.new;
+  const a = enc.encode(aStr);
+  const b = enc.encode(bStr);
+  if (a.length > BUF_CAP || b.length > BUF_CAP) return runJsFloor(input);
+  let n;
+  const m = mem();
+  try {
+    const ap = instance.exports.bufa_ptr();
+    const bp = instance.exports.bufb_ptr();
+    m.set(a, ap);
+    m.set(b, bp);
+    n = instance.exports.run_texts(ap, a.length, bp, b.length);
+  } catch (e) {
+    return runJsFloor(input);
   }
-  pushRun(KEEP, suffix);
-
-  // Group the runs into change runs: stretches of deletes/inserts
-  // between two kept lines, each with its old/new start and totals.
-  const changes = [];
-  let o = 0;
-  let p = 0;
-  let deleted = 0;
-  let inserted = 0;
-  for (let i = 0; i < kinds.length; i++) {
-    const kind = kinds[i];
-    const count = counts[i];
-    if (kind === KEEP) {
-      o += count;
-      p += count;
-      continue;
-    }
-    let c = changes.length > 0 ? changes[changes.length - 1] : undefined;
-    if (c === undefined || c.o + c.dels !== o || c.p + c.ins !== p) {
-      c = { o, p, dels: 0, ins: 0 };
-      changes.push(c);
-    }
-    if (kind === DELETE) {
-      c.dels += count;
-      o += count;
-      deleted += count;
-    } else {
-      c.ins += count;
-      p += count;
-      inserted += count;
-    }
-  }
-
-  // Group change runs into hunks: runs at most 6 kept lines apart share one.
-  const hunks = [];
-  for (let i = 0; i < changes.length; i++) {
-    const c = changes[i];
-    const h = hunks.length > 0 ? hunks[hunks.length - 1] : undefined;
-    const prev = h !== undefined ? h[h.length - 1] : undefined;
-    if (prev !== undefined && c.o - (prev.o + prev.dels) <= 6) h.push(c);
-    else hunks.push([c]);
-  }
-
-  const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
-  for (let hi = 0; hi < hunks.length; hi++) {
-    const h = hunks[hi];
-    const first = h[0];
-    const last = h[h.length - 1];
-    const oldStart = first.o - 3 > 0 ? first.o - 3 : 0;
-    const newStart = first.p - (first.o - oldStart);
-    const after = n - (last.o + last.dels) < 3 ? n - (last.o + last.dels) : 3;
-    const oldEnd = last.o + last.dels + after;
-    const newEnd = last.p + last.ins + after;
-    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
-    let at = oldStart;
-    for (let ci = 0; ci < h.length; ci++) {
-      const c = h[ci];
-      for (; at < c.o; at++) out.push(written('=', aStr[at], !(aBare && at === n - 1)));
-      for (let t = 0; t < c.dels; t++) out.push(written('-', aStr[c.o + t], !(aBare && c.o + t === n - 1)));
-      for (let t = 0; t < c.ins; t++) out.push(written('+', bStr[c.p + t], !(bBare && c.p + t === m - 1)));
-      at = c.o + c.dels;
-    }
-    for (; at < oldEnd; at++) out.push(written('=', aStr[at], !(aBare && at === n - 1)));
-  }
-  return out.join('');
+  if (n < 0) return runJsFloor(input);
+  const patch = dec.decode(m.subarray(instance.exports.out_ptr(), instance.exports.out_ptr() + n));
+  if (escA || escB) return unescapePatch(patch);
+  return patch;
 }
